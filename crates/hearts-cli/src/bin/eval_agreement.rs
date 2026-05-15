@@ -105,11 +105,16 @@ fn mixed_choose(
     }
 }
 
-fn play_to_28_cards(hands: [CardSet; 4], rng: &mut StdRng) -> Option<GameState> {
+// Play forward to 32-cards-remaining trick boundary. Starting agreement test
+// here (rather than 28) so the depth-limited solver plays one trick of search
+// and fires its eval at the 28-card boundary — matching the training-data
+// distribution. Starting at 28 would push eval calls to 24-card states, which
+// the training data never covered.
+fn play_to_32_cards(hands: [CardSet; 4], rng: &mut StdRng) -> Option<GameState> {
     let mut state = GameState::new_with_deal(hands, DeckConfig::Full);
     let mut rule_bot = RuleBot::new();
 
-    for _ in 0..24 {
+    for _ in 0..20 {
         let legal = state.legal_moves();
         if legal.is_empty() {
             return None;
@@ -119,7 +124,7 @@ fn play_to_28_cards(hands: [CardSet; 4], rng: &mut StdRng) -> Option<GameState> 
     }
 
     let cards_remaining: u32 = state.hands.iter().map(|h| h.count()).sum();
-    if cards_remaining != 28 || !state.current_trick.is_empty() {
+    if cards_remaining != 32 || !state.current_trick.is_empty() {
         return None;
     }
 
@@ -147,7 +152,7 @@ fn main() {
         let hands = DeckConfig::Full.deal(&mut rng);
         let play_seed = rng.gen::<u64>();
         let mut play_rng = StdRng::seed_from_u64(play_seed);
-        if let Some(state) = play_to_28_cards(hands, &mut play_rng) {
+        if let Some(state) = play_to_32_cards(hands, &mut play_rng) {
             positions.push(state);
         }
     }

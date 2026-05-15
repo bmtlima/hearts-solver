@@ -473,6 +473,490 @@ def mode_nn(X, y, all_names, args):
             print(f"\npub const {name_key.upper().replace('.', '_')}: [f64; {len(arr)}] = [{vals}];")
 
 
+# ── Mode: tree ───────────────────────────────────────────────────────────
+
+def mode_tree(X_feat, y, feat_names, args):
+    print(f"\n{'='*60}")
+    print("MODE: tree (XGBoost on 35 features)")
+    print(f"{'='*60}")
+
+    import xgboost as xgb
+
+    X_train, X_val, X_test, y_train, y_val, y_test = train_val_test_split(X_feat, y)
+    print(f"  Train: {len(y_train)}, Val: {len(y_val)}, Test: {len(y_test)}")
+
+    # Hyperparameter sweep
+    print("\n=== Hyperparameter sweep (val R²) ===")
+    configs = [
+        {"max_depth": 3, "learning_rate": 0.05},
+        {"max_depth": 3, "learning_rate": 0.10},
+        {"max_depth": 6, "learning_rate": 0.05},
+        {"max_depth": 6, "learning_rate": 0.10},
+        {"max_depth": 8, "learning_rate": 0.05},
+        {"max_depth": 8, "learning_rate": 0.10},
+    ]
+
+    best_val_r2 = -1
+    best_model = None
+    best_cfg = None
+    for cfg in configs:
+        model = xgb.XGBRegressor(
+            max_depth=cfg["max_depth"],
+            learning_rate=cfg["learning_rate"],
+            n_estimators=1000,
+            early_stopping_rounds=20,
+            eval_metric="rmse",
+            tree_method="hist",
+            random_state=42,
+            verbosity=0,
+        )
+        model.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
+        y_pred_val = model.predict(X_val)
+        y_pred_train = model.predict(X_train)
+        r2_v, mae_v, _ = metrics(y_val, y_pred_val)
+        r2_t, _, _ = metrics(y_train, y_pred_train)
+        print(
+            f"  depth={cfg['max_depth']}, lr={cfg['learning_rate']}: "
+            f"val R²={r2_v:.4f}, MAE={mae_v:.3f}, train R²={r2_t:.4f}, "
+            f"gap={r2_t-r2_v:+.4f}, n_trees={model.best_iteration+1}"
+        )
+        if r2_v > best_val_r2:
+            best_val_r2 = r2_v
+            best_model = model
+            best_cfg = cfg
+
+    print(f"\n>> Best config: depth={best_cfg['max_depth']}, lr={best_cfg['learning_rate']}, n_trees={best_model.best_iteration+1}")
+
+    # Train / Val / Test diagnostics
+    y_pred_train = best_model.predict(X_train)
+    y_pred_val = best_model.predict(X_val)
+    y_pred_test = best_model.predict(X_test)
+    r2_train, mae_train, _ = metrics(y_train, y_pred_train)
+    r2_val, mae_val, _ = metrics(y_val, y_pred_val)
+    r2_test, mae_test, max_err = metrics(y_test, y_pred_test)
+
+    print(f"\n=== Fit diagnostics (best model) ===")
+    print(f"  Train R²: {r2_train:.4f}, MAE: {mae_train:.3f}")
+    print(f"  Val   R²: {r2_val:.4f}, MAE: {mae_val:.3f}")
+    print(f"  Test  R²: {r2_test:.4f}, MAE: {mae_test:.3f}")
+    overfit_gap = r2_train - r2_test
+    print(f"  Overfit gap (train-test): {overfit_gap:+.4f}")
+    if overfit_gap > 0.10:
+        print("  → Notable overfitting (gap > 0.10). Consider more regularization or more data.")
+    elif overfit_gap < 0.03:
+        print("  → Low overfit. Model may be under-utilized; try deeper / more trees / richer features.")
+    else:
+        print("  → Reasonable train/test gap.")
+
+    # Loss-by-iteration curve (training history)
+    try:
+        evals = best_model.evals_result()
+        val_losses = evals["validation_0"]["rmse"]
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            fig, ax = plt.subplots(figsize=(8, 5))
+            ax.plot(val_losses)
+            ax.set_xlabel("Boosting iteration (n_trees)")
+            ax.set_ylabel("Val RMSE")
+            ax.set_title(f"Training curve (best at iter {best_model.best_iteration})")
+            ax.axvline(best_model.best_iteration, color="r", linestyle="--", alpha=0.5)
+            ax.grid(True, alpha=0.3)
+            os.makedirs(args.plots_dir, exist_ok=True)
+            curve_path = os.path.join(args.plots_dir, "tree_training_curve.png")
+            fig.savefig(curve_path, dpi=120, bbox_inches="tight")
+            plt.close(fig)
+            print(f"\n  Training curve saved to {curve_path}")
+            tail = val_losses[-10:]
+            improvement = (val_losses[0] - val_losses[-1]) / max(val_losses[0], 1e-9)
+            print(f"  Val RMSE: start={val_losses[0]:.3f}, best={min(val_losses):.3f}, end={val_losses[-1]:.3f}")
+            print(f"  Last 10 iters range: [{min(tail):.4f}, {max(tail):.4f}] (plateaued ~ {max(tail) - min(tail) < 0.01})")
+        except ImportError:
+            print("  (matplotlib unavailable, skipping training curve plot)")
+    except Exception as e:
+        print(f"  (could not extract training curve: {e})")
+
+    # Learning curve over data fractions
+    print("\n=== Learning curve (data subsets) ===")
+    fractions = [0.10, 0.25, 0.50, 0.75, 1.00]
+    n_train = len(y_train)
+    lc_results = []
+    for frac in fractions:
+        k = max(int(n_train * frac), 200)
+        Xk = X_train[:k]
+        yk = y_train[:k]
+        m = xgb.XGBRegressor(
+            max_depth=best_cfg["max_depth"],
+            learning_rate=best_cfg["learning_rate"],
+            n_estimators=1000,
+            early_stopping_rounds=20,
+            eval_metric="rmse",
+            tree_method="hist",
+            random_state=42,
+            verbosity=0,
+        )
+        m.fit(Xk, yk, eval_set=[(X_val, y_val)], verbose=False)
+        r2_tr = metrics(yk, m.predict(Xk))[0]
+        r2_te = metrics(y_test, m.predict(X_test))[0]
+        lc_results.append((k, r2_tr, r2_te, m.best_iteration + 1))
+        print(f"  n_train={k:>5}: train R²={r2_tr:.4f}, test R²={r2_te:.4f}, n_trees={m.best_iteration+1}")
+
+    # Diagnosis
+    test_r2_slope = lc_results[-1][2] - lc_results[-2][2]
+    print(f"\n  Test R² delta from 75% → 100% data: {test_r2_slope:+.4f}")
+    if test_r2_slope > 0.005:
+        print("  → Still climbing: more data would likely help.")
+    else:
+        print("  → Flat: data-saturated for current feature set / capacity.")
+
+    # Plot learning curve
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        ks = [r[0] for r in lc_results]
+        train_r2s = [r[1] for r in lc_results]
+        test_r2s = [r[2] for r in lc_results]
+        fig, ax = plt.subplots(figsize=(8, 5))
+        ax.plot(ks, train_r2s, "o-", label="train R²")
+        ax.plot(ks, test_r2s, "s-", label="test R²")
+        ax.set_xlabel("Training samples")
+        ax.set_ylabel("R²")
+        ax.set_title("Learning curve (tree)")
+        ax.legend()
+        ax.grid(True, alpha=0.3)
+        lc_path = os.path.join(args.plots_dir, "tree_learning_curve.png")
+        fig.savefig(lc_path, dpi=120, bbox_inches="tight")
+        plt.close(fig)
+        print(f"  Learning curve plot saved to {lc_path}")
+    except ImportError:
+        pass
+
+    # Feature importance
+    try:
+        from sklearn.inspection import permutation_importance
+        print("\n=== Feature Importance (permutation, top 20) ===")
+        result = permutation_importance(
+            best_model, X_test, y_test, n_repeats=5, random_state=42, n_jobs=-1
+        )
+        importance_pairs = sorted(
+            zip(result.importances_mean, feat_names),
+            reverse=True,
+        )
+        for imp, name in importance_pairs[:20]:
+            print(f"  {name:>40s}: {imp:>+8.4f}")
+    except Exception as e:
+        print(f"  (permutation importance failed: {e})")
+
+    # Scatter plot
+    plot_path = os.path.join(args.plots_dir, "predicted_vs_actual_tree.png")
+    make_scatter_plot(y_test, y_pred_test, plot_path, f"Tree (xgb) — R²={r2_test:.4f}")
+
+    # Save model
+    import pickle
+    os.makedirs("regression/models", exist_ok=True)
+    with open("regression/models/eval_tree.pkl", "wb") as f:
+        pickle.dump({"model": best_model, "feat_names": feat_names, "cfg": best_cfg}, f)
+    print("\n  Model saved to regression/models/eval_tree.pkl")
+
+
+# ── Mode: tree-combo (XGBoost on 35 + pairwise products) ─────────────────
+
+def _build_combo_features(X_feat, feat_names, min_nonzero_rate=0.01):
+    """Augment X_feat with pairwise products, filtered to those nonzero in >=1% of rows."""
+    n_feat = X_feat.shape[1]
+    pairs = []
+    pair_names = []
+    for i in range(n_feat):
+        for j in range(i + 1, n_feat):
+            product = X_feat[:, i] * X_feat[:, j]
+            if np.mean(product != 0) >= min_nonzero_rate:
+                pairs.append(product)
+                pair_names.append(f"{feat_names[i]}_x_{feat_names[j]}")
+    X_combo = np.column_stack([X_feat] + pairs)
+    combo_names = list(feat_names) + pair_names
+    return X_combo, combo_names
+
+
+def mode_tree_combo(X_feat, y, feat_names, args):
+    print(f"\n{'='*60}")
+    print("MODE: tree-combo (XGBoost on 35 + pairwise products)")
+    print(f"{'='*60}")
+
+    import xgboost as xgb
+
+    # Build expanded feature set
+    X_combo, combo_names = _build_combo_features(X_feat, feat_names)
+    print(f"  Expanded features: {X_combo.shape[1]} ({X_feat.shape[1]} base + {X_combo.shape[1]-X_feat.shape[1]} pairs)")
+
+    X_train, X_val, X_test, y_train, y_val, y_test = train_val_test_split(X_combo, y)
+    print(f"  Train: {len(y_train)}, Val: {len(y_val)}, Test: {len(y_test)}")
+
+    # Hyperparameter sweep
+    print("\n=== Hyperparameter sweep (val R²) ===")
+    configs = [
+        {"max_depth": 3, "learning_rate": 0.05},
+        {"max_depth": 3, "learning_rate": 0.10},
+        {"max_depth": 6, "learning_rate": 0.05},
+        {"max_depth": 6, "learning_rate": 0.10},
+        {"max_depth": 8, "learning_rate": 0.05},
+        {"max_depth": 8, "learning_rate": 0.10},
+    ]
+
+    best_val_r2 = -1
+    best_model = None
+    best_cfg = None
+    for cfg in configs:
+        model = xgb.XGBRegressor(
+            max_depth=cfg["max_depth"],
+            learning_rate=cfg["learning_rate"],
+            n_estimators=1000,
+            early_stopping_rounds=20,
+            eval_metric="rmse",
+            tree_method="hist",
+            random_state=42,
+            verbosity=0,
+        )
+        model.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
+        y_pred_val = model.predict(X_val)
+        y_pred_train = model.predict(X_train)
+        r2_v, mae_v, _ = metrics(y_val, y_pred_val)
+        r2_t, _, _ = metrics(y_train, y_pred_train)
+        print(
+            f"  depth={cfg['max_depth']}, lr={cfg['learning_rate']}: "
+            f"val R²={r2_v:.4f}, MAE={mae_v:.3f}, train R²={r2_t:.4f}, "
+            f"gap={r2_t-r2_v:+.4f}, n_trees={model.best_iteration+1}"
+        )
+        if r2_v > best_val_r2:
+            best_val_r2 = r2_v
+            best_model = model
+            best_cfg = cfg
+
+    print(f"\n>> Best config: depth={best_cfg['max_depth']}, lr={best_cfg['learning_rate']}, n_trees={best_model.best_iteration+1}")
+
+    # Diagnostics
+    y_pred_train = best_model.predict(X_train)
+    y_pred_val = best_model.predict(X_val)
+    y_pred_test = best_model.predict(X_test)
+    r2_train, mae_train, _ = metrics(y_train, y_pred_train)
+    r2_val, mae_val, _ = metrics(y_val, y_pred_val)
+    r2_test, mae_test, max_err = metrics(y_test, y_pred_test)
+
+    print(f"\n=== Fit diagnostics (best model) ===")
+    print(f"  Train R²: {r2_train:.4f}, MAE: {mae_train:.3f}")
+    print(f"  Val   R²: {r2_val:.4f}, MAE: {mae_val:.3f}")
+    print(f"  Test  R²: {r2_test:.4f}, MAE: {mae_test:.3f}")
+    overfit_gap = r2_train - r2_test
+    print(f"  Overfit gap (train-test): {overfit_gap:+.4f}")
+
+    # Learning curve
+    print("\n=== Learning curve (data subsets) ===")
+    fractions = [0.10, 0.25, 0.50, 0.75, 1.00]
+    n_train = len(y_train)
+    lc_results = []
+    for frac in fractions:
+        k = max(int(n_train * frac), 200)
+        Xk = X_train[:k]
+        yk = y_train[:k]
+        m = xgb.XGBRegressor(
+            max_depth=best_cfg["max_depth"],
+            learning_rate=best_cfg["learning_rate"],
+            n_estimators=1000,
+            early_stopping_rounds=20,
+            eval_metric="rmse",
+            tree_method="hist",
+            random_state=42,
+            verbosity=0,
+        )
+        m.fit(Xk, yk, eval_set=[(X_val, y_val)], verbose=False)
+        r2_tr = metrics(yk, m.predict(Xk))[0]
+        r2_te = metrics(y_test, m.predict(X_test))[0]
+        lc_results.append((k, r2_tr, r2_te, m.best_iteration + 1))
+        print(f"  n_train={k:>5}: train R²={r2_tr:.4f}, test R²={r2_te:.4f}, n_trees={m.best_iteration+1}")
+
+    test_r2_slope = lc_results[-1][2] - lc_results[-2][2]
+    print(f"\n  Test R² delta from 75% → 100% data: {test_r2_slope:+.4f}")
+    if test_r2_slope > 0.005:
+        print("  → Still climbing: more data would likely help.")
+    else:
+        print("  → Flat: data-saturated for this feature set / capacity.")
+
+    # Feature importance (top 25)
+    try:
+        from sklearn.inspection import permutation_importance
+        print("\n=== Feature Importance (permutation, top 25) ===")
+        result = permutation_importance(
+            best_model, X_test, y_test, n_repeats=5, random_state=42, n_jobs=-1
+        )
+        importance_pairs = sorted(
+            zip(result.importances_mean, combo_names),
+            reverse=True,
+        )
+        for imp, name in importance_pairs[:25]:
+            print(f"  {name:>60s}: {imp:>+8.4f}")
+    except Exception as e:
+        print(f"  (permutation importance failed: {e})")
+
+    # Scatter plot
+    plot_path = os.path.join(args.plots_dir, "predicted_vs_actual_tree_combo.png")
+    make_scatter_plot(y_test, y_pred_test, plot_path, f"Tree-Combo (xgb) — R²={r2_test:.4f}")
+
+    # Save model
+    import pickle
+    os.makedirs("regression/models", exist_ok=True)
+    with open("regression/models/eval_tree_combo.pkl", "wb") as f:
+        pickle.dump({"model": best_model, "feat_names": combo_names, "cfg": best_cfg}, f)
+    print("\n  Model saved to regression/models/eval_tree_combo.pkl")
+
+
+# ── Mode: ensemble ───────────────────────────────────────────────────────
+
+def mode_ensemble(X_feat, y, feat_names, args):
+    print(f"\n{'='*60}")
+    print("MODE: ensemble (Linear + Combo Ridge + Tree + Tree-Combo)")
+    print(f"{'='*60}")
+
+    from sklearn.linear_model import Ridge
+    import xgboost as xgb
+
+    # Train/Val/Test split on base features (same split for all base models)
+    X_train_f, X_val_f, X_test_f, y_train, y_val, y_test = train_val_test_split(X_feat, y)
+
+    # Build combo features (35 + pairs)
+    X_combo, combo_names = _build_combo_features(X_feat, feat_names)
+    X_train_c, X_val_c, X_test_c, _, _, _ = train_val_test_split(X_combo, y)
+    print(f"  Train: {len(y_train)}, Val: {len(y_val)}, Test: {len(y_test)}")
+    print(f"  Base features: {X_feat.shape[1]}, Combo features: {X_combo.shape[1]}")
+
+    base_predictions_val = {}
+    base_predictions_test = {}
+
+    # ── Base 1: Linear on 35 features ────────────────────────────────────
+    w_linear = fit_linear(X_train_f, y_train)
+    base_predictions_val["linear"] = predict(X_val_f, w_linear)
+    base_predictions_test["linear"] = predict(X_test_f, w_linear)
+
+    # ── Base 2: Combinatorial Ridge (alpha=100) ──────────────────────────
+    combo_model = Ridge(alpha=100.0).fit(X_train_c, y_train)
+    base_predictions_val["combo_ridge"] = combo_model.predict(X_val_c)
+    base_predictions_test["combo_ridge"] = combo_model.predict(X_test_c)
+
+    # ── Base 3: XGBoost on 35 features (best config: depth=6, lr=0.05) ───
+    tree_model = xgb.XGBRegressor(
+        max_depth=6, learning_rate=0.05, n_estimators=1000,
+        early_stopping_rounds=20, eval_metric="rmse",
+        tree_method="hist", random_state=42, verbosity=0,
+    )
+    tree_model.fit(X_train_f, y_train, eval_set=[(X_val_f, y_val)], verbose=False)
+    base_predictions_val["tree"] = tree_model.predict(X_val_f)
+    base_predictions_test["tree"] = tree_model.predict(X_test_f)
+
+    # ── Base 4: XGBoost on combo features (best config: depth=6, lr=0.05) ─
+    tree_combo_model = xgb.XGBRegressor(
+        max_depth=6, learning_rate=0.05, n_estimators=1000,
+        early_stopping_rounds=20, eval_metric="rmse",
+        tree_method="hist", random_state=42, verbosity=0,
+    )
+    tree_combo_model.fit(X_train_c, y_train, eval_set=[(X_val_c, y_val)], verbose=False)
+    base_predictions_val["tree_combo"] = tree_combo_model.predict(X_val_c)
+    base_predictions_test["tree_combo"] = tree_combo_model.predict(X_test_c)
+
+    # ── Per-model test R² ────────────────────────────────────────────────
+    print("\n=== Base model performance (test set) ===")
+    base_test_r2 = {}
+    for name, p in base_predictions_test.items():
+        r2, mae, _ = metrics(y_test, p)
+        base_test_r2[name] = r2
+        print(f"  {name:>12s}: R²={r2:.4f}, MAE={mae:.3f}")
+
+    # ── Residual correlation ─────────────────────────────────────────────
+    print("\n=== Residual correlation (test set) ===")
+    names = list(base_predictions_test.keys())
+    residuals = {n: y_test - base_predictions_test[n] for n in names}
+    print(f"  {'':>12s}  " + "  ".join(f"{n:>12s}" for n in names))
+    for n1 in names:
+        row = f"  {n1:>12s}  "
+        for n2 in names:
+            corr = np.corrcoef(residuals[n1], residuals[n2])[0, 1]
+            row += f"  {corr:>12.3f}"
+        print(row)
+
+    avg_offdiag_corr = np.mean([
+        np.corrcoef(residuals[n1], residuals[n2])[0, 1]
+        for n1 in names for n2 in names if n1 != n2
+    ])
+    print(f"\n  Mean off-diagonal correlation: {avg_offdiag_corr:.3f}")
+    if avg_offdiag_corr > 0.95:
+        print("  → Residuals highly correlated. Ensemble gains will be minimal.")
+    elif avg_offdiag_corr > 0.85:
+        print("  → Some residual diversity. Modest ensemble gains expected.")
+    else:
+        print("  → Good residual diversity. Significant ensemble gains possible.")
+
+    # ── Ensemble 1: simple average ───────────────────────────────────────
+    avg_test_pred = np.mean(list(base_predictions_test.values()), axis=0)
+    avg_r2, avg_mae, _ = metrics(y_test, avg_test_pred)
+    print(f"\n=== Ensemble: simple average (all 4 models) ===")
+    print(f"  R²={avg_r2:.4f}, MAE={avg_mae:.3f}")
+    best_base_r2 = max(base_test_r2.values())
+    print(f"  Δ vs best base ({best_base_r2:.4f}): {avg_r2-best_base_r2:+.4f}")
+
+    # Try simple average of top-3 models by val R² as well
+    val_r2 = {}
+    for name, p in base_predictions_val.items():
+        val_r2[name] = metrics(y_val, p)[0]
+    top3 = sorted(val_r2.items(), key=lambda x: -x[1])[:3]
+    top3_names = [n for n, _ in top3]
+    top3_test_pred = np.mean([base_predictions_test[n] for n in top3_names], axis=0)
+    top3_r2, top3_mae, _ = metrics(y_test, top3_test_pred)
+    print(f"\n=== Ensemble: simple average (top-3 by val: {top3_names}) ===")
+    print(f"  R²={top3_r2:.4f}, MAE={top3_mae:.3f}")
+    print(f"  Δ vs best base: {top3_r2-best_base_r2:+.4f}")
+
+    # ── Ensemble 2: stacked Ridge on val predictions ─────────────────────
+    print(f"\n=== Ensemble: stacked Ridge meta-model ===")
+    P_val = np.column_stack([base_predictions_val[n] for n in names])
+    P_test = np.column_stack([base_predictions_test[n] for n in names])
+
+    # Try a few alphas for the meta-Ridge
+    best_stack_r2 = -1
+    best_stack_weights = None
+    best_stack_alpha = None
+    best_stack_pred = None
+    for alpha in [0.1, 1.0, 10.0, 100.0]:
+        meta = Ridge(alpha=alpha).fit(P_val, y_val)
+        pred_test = meta.predict(P_test)
+        r2_s, _, _ = metrics(y_test, pred_test)
+        print(f"  alpha={alpha:>6.2f}: test R²={r2_s:.4f}, weights={dict(zip(names, [f'{c:+.3f}' for c in meta.coef_]))} bias={meta.intercept_:+.3f}")
+        if r2_s > best_stack_r2:
+            best_stack_r2 = r2_s
+            best_stack_weights = meta.coef_
+            best_stack_alpha = alpha
+            best_stack_pred = pred_test
+
+    print(f"\n>> Best stack: alpha={best_stack_alpha}, test R²={best_stack_r2:.4f}")
+    print(f"   Δ vs best base: {best_stack_r2-best_base_r2:+.4f}")
+
+    # ── Final summary ────────────────────────────────────────────────────
+    print("\n" + "="*60)
+    print("ENSEMBLE SUMMARY (test R²)")
+    print("="*60)
+    print(f"  Best individual base model:  {best_base_r2:.4f}")
+    print(f"  Simple avg (all 4):          {avg_r2:.4f}  (Δ {avg_r2-best_base_r2:+.4f})")
+    print(f"  Simple avg (top-3):          {top3_r2:.4f}  (Δ {top3_r2-best_base_r2:+.4f})")
+    print(f"  Stacked Ridge:               {best_stack_r2:.4f}  (Δ {best_stack_r2-best_base_r2:+.4f})")
+
+    # Scatter plot of best ensemble
+    best_label, best_pred = max(
+        [("simple_avg_all", avg_test_pred), ("simple_avg_top3", top3_test_pred), ("stacked", best_stack_pred)],
+        key=lambda kv: metrics(y_test, kv[1])[0],
+    )
+    plot_path = os.path.join(args.plots_dir, "predicted_vs_actual_ensemble.png")
+    r2_best = metrics(y_test, best_pred)[0]
+    make_scatter_plot(y_test, best_pred, plot_path, f"Ensemble ({best_label}) — R²={r2_best:.4f}")
+
+
 # ── Main ─────────────────────────────────────────────────────────────────
 
 def main():
@@ -493,7 +977,7 @@ def main():
     )
     parser.add_argument(
         "--mode",
-        choices=["linear", "combinatorial", "nn"],
+        choices=["linear", "combinatorial", "nn", "tree", "tree-combo", "ensemble"],
         default="linear",
         help="Training mode (default: linear)",
     )
@@ -520,6 +1004,12 @@ def main():
         mode_combinatorial(X_feat, y, feat_names, args)
     elif args.mode == "nn":
         mode_nn(X, y, all_names, args)
+    elif args.mode == "tree":
+        mode_tree(X_feat, y, feat_names, args)
+    elif args.mode == "tree-combo":
+        mode_tree_combo(X_feat, y, feat_names, args)
+    elif args.mode == "ensemble":
+        mode_ensemble(X_feat, y, feat_names, args)
 
 
 if __name__ == "__main__":

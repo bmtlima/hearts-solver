@@ -321,12 +321,21 @@ fn paranoid_recursive_f64(
         return state.final_scores()[ai_player.index()] as f64;
     }
 
-    // Eval cutoff: only at trick boundaries (empty current trick)
-    if state.current_trick.is_empty() {
-        let cards_remaining: u32 = state.hands.iter().map(|h| h.count()).sum();
-        if cards_remaining <= eval_cutoff {
-            return super::eval::eval_position(state, ai_player);
-        }
+    // Eval cutoff: fire as soon as cards_remaining <= cutoff, even mid-trick.
+    //
+    // Earlier this also required `current_trick.is_empty()`. That created an
+    // off-by-one: when the search entered at an empty-trick boundary state at
+    // (or near) the cutoff, the next state with cards_remaining <= cutoff that
+    // was *also* empty-trick was one full trick deeper — so the eval fired at
+    // 24-card empty-trick states instead of the 28-card boundary it was
+    // trained on. Dropping the empty-trick requirement matches training-time
+    // labeling more closely; the eval still gets called at a 28-card
+    // empty-trick state when the search descends from a deeper start (the
+    // common pimc-dl-from-52-cards case), since that's the first state at or
+    // below the cutoff it will encounter.
+    let cards_remaining: u32 = state.hands.iter().map(|h| h.count()).sum();
+    if cards_remaining <= eval_cutoff {
+        return super::eval::eval_position(state, ai_player);
     }
 
     let legal = state.legal_moves();
